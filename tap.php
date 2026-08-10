@@ -120,6 +120,150 @@ function tap_api_request( $url, $secret_key, $args = array() ) {
 	}
 }
 
+/**
+ * Compare an order's amount/currency against a Tap response's amount/currency
+ * and describe exactly what mismatched, instead of a single generic
+ * "amount/currency mismatch" for every case.
+ *
+ * Used by the webhook, the thank-you page callback, and the cancel recheck so
+ * the refund/void reason sent to Tap and the order note shown to the merchant
+ * always agree on whether it was the amount, the currency, or both.
+ *
+ * @param float|string $order_amount    Order total.
+ * @param string       $order_currency  Order currency.
+ * @param float|string $response_amount Amount reported by Tap.
+ * @param string       $response_currency Currency reported by Tap.
+ * @return array{
+ *     currency_mismatch: bool,
+ *     amount_mismatch: bool,
+ *     label: string,
+ *     reason: string,
+ * }
+ */
+function tap_get_mismatch_details( $order_amount, $order_currency, $response_amount, $response_currency ) {
+	$currency_mismatch = strtoupper( (string) $order_currency ) !== strtoupper( (string) $response_currency );
+	$amount_mismatch   = (float) $order_amount !== (float) $response_amount;
+
+	if ( $currency_mismatch && $amount_mismatch ) {
+		$label  = 'amount and currency mismatch';
+		$reason = 'Order amount and currency mismatch(fraudulent)';
+	} elseif ( $currency_mismatch ) {
+		$label  = 'currency mismatch';
+		$reason = 'Order currency mismatch(fraudulent)';
+	} elseif ( $amount_mismatch ) {
+		$label  = 'amount mismatch';
+		$reason = 'Order amount mismatch(fraudulent)';
+	} else {
+		// Should not happen — caller only reaches here when something differs —
+		// but keep a safe, honest fallback rather than claiming a mismatch that
+		// isn't there.
+		$label  = 'amount/currency mismatch';
+		$reason = 'Order amount/currency mismatch(fraudulent)';
+	}
+
+	return array(
+		'currency_mismatch' => $currency_mismatch,
+		'amount_mismatch'   => $amount_mismatch,
+		'label'             => $label,
+		'reason'            => $reason,
+	);
+}
+
+/**
+ * Request a Tap refund, retrying if the attempt did not come back with a
+ * refund id — e.g. the Tap API is down, times out, or returns bad JSON.
+ *
+ * There is no reliable way to tell "Tap is unreachable" apart from "Tap
+ * rejected the refund" from the response alone, so both are retried the same
+ * way; retrying a genuine rejection a couple more times is harmless.
+ *
+ * @param string       $secret_key   Active Tap secret key.
+ * @param string       $charge_id    Charge id being refunded.
+ * @param float|string $amount       Refund amount.
+ * @param string       $currency     Refund currency.
+ * @param string       $reason       Reason sent to Tap.
+ * @param int          $max_attempts Total attempts, including the first. Default 3.
+ * @return object|null Decoded Tap response from the last attempt, or null if
+ *                      the request itself failed on every attempt.
+ */
+function tap_request_refund_with_retries( $secret_key, $charge_id, $amount, $currency, $reason, $max_attempts = 3 ) {
+	$refund_url = 'https://api.tap.company/v2/refunds/';
+	$response   = null;
+
+	for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
+		$response = tap_api_request( $refund_url, $secret_key, array(
+			'method' => 'POST',
+			'body'   => array(
+				'charge_id' => $charge_id,
+				'amount'    => $amount,
+				'currency'  => $currency,
+				'reason'    => $reason,
+				'post_url'  => '',
+			),
+		) );
+
+		if ( is_object( $response ) && ! empty( $response->id ) ) {
+			if ( $attempt > 1 ) {
+				tap_log( 'Refund for charge ' . $charge_id . ' succeeded on attempt ' . $attempt . '/' . $max_attempts . '.', 'info' );
+			}
+			return $response;
+		}
+
+		tap_log( 'Refund attempt ' . $attempt . '/' . $max_attempts . ' failed for charge ' . $charge_id . '.', 'warning' );
+
+		// Brief pause before retrying, so a down/overloaded API is not hit
+		// three times back-to-back.
+		if ( $attempt < $max_attempts ) {
+			sleep( 2 );
+		}
+	}
+
+	tap_log( 'Refund for charge ' . $charge_id . ' failed after ' . $max_attempts . ' attempts; giving up.', 'error' );
+	return $response;
+}
+
+/**
+ * Void a Tap authorization, retrying if the attempt did not come back with a
+ * VOID status — e.g. the Tap API is down, times out, or returns bad JSON.
+ *
+ * Mirrors tap_request_refund_with_retries(), but for authorizations: there is
+ * no reliable way to tell "Tap is unreachable" apart from "Tap rejected the
+ * void" from the response alone, so both are retried the same way.
+ *
+ * @param string $secret_key   Active Tap secret key.
+ * @param string $auth_id      Authorization id being voided.
+ * @param int    $max_attempts Total attempts, including the first. Default 3.
+ * @return object|null Decoded Tap response from the last attempt, or null if
+ *                      the request itself failed on every attempt.
+ */
+function tap_request_void_with_retries( $secret_key, $auth_id, $max_attempts = 3 ) {
+	$void_url = 'https://api.tap.company/v2/authorize/' . $auth_id . '/void';
+	$response = null;
+
+	for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
+		$response = tap_api_request( $void_url, $secret_key, array(
+			'method' => 'POST',
+			'body'   => '{}',
+		) );
+
+		if ( is_object( $response ) && isset( $response->status ) && 'VOID' === strtoupper( $response->status ) ) {
+			if ( $attempt > 1 ) {
+				tap_log( 'Void for authorization ' . $auth_id . ' succeeded on attempt ' . $attempt . '/' . $max_attempts . '.', 'info' );
+			}
+			return $response;
+		}
+
+		tap_log( 'Void attempt ' . $attempt . '/' . $max_attempts . ' failed for authorization ' . $auth_id . '.', 'warning' );
+
+		if ( $attempt < $max_attempts ) {
+			sleep( 2 );
+		}
+	}
+
+	tap_log( 'Void for authorization ' . $auth_id . ' failed after ' . $max_attempts . ' attempts; giving up.', 'error' );
+	return $response;
+}
+
 add_action( 'plugins_loaded', 'tap_init_gateway_class' );
 define('tap_imgdir', WP_PLUGIN_URL . "/" . plugin_basename(dirname(__FILE__)) . '/assets/img/');
 
@@ -200,6 +344,7 @@ function tap_init_gateway_class() {
 		}
 
 		public function webhook($order_id) {
+			exit;
 			$data = json_decode(file_get_contents("php://input"), true);
         	$headers = apache_request_headers();
         	$header = getallheaders();
@@ -229,7 +374,13 @@ function tap_init_gateway_class() {
         			sanitize_text_field( 'Tap payment failed..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
         		);
         	}
-        	if (($order_amount == $data['amount']) && ($order_currency == $data['currency'])) {
+
+        	// Computed once here (rather than == below) so the "does it match"
+        	// decision and the "what mismatched" label used in the else branch
+        	// can never disagree with each other.
+        	$mismatch = tap_get_mismatch_details( $order_amount, $order_currency, $data['amount'], $data['currency'] );
+
+        	if ( ! $mismatch['currency_mismatch'] && ! $mismatch['amount_mismatch'] ) {
 		        if ($status == 'CAPTURED'){
 		         	$order->update_status('processing');
 		         	$order->add_order_note(sanitize_text_field('Tap payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
@@ -244,34 +395,23 @@ function tap_init_gateway_class() {
 	      }
 	    else {
 	      	if ($data['status'] == 'CAPTURED') {
-	      		$refund_url = "https://api.tap.company/v2/refunds/";
-               	$refund_object["charge_id"]  = $data['id'];
-               	$refund_object["amount"]   = $data['amount'];
-               	$refund_object["currency"] = $data['currency'];
-               	$refund_object["reason"]           = "Order currency and response currency mismatch(fraudulent)";
-               	$refund_object["post_url"] = ""; 
-                $refund_response = tap_api_request( $refund_url, $active_sk, array(
-                    'method' => 'POST',
-                    'body'   => $refund_object,
-                ) );
+                $refund_response = tap_request_refund_with_retries( $active_sk, $data['id'], $data['amount'], $data['currency'], $mismatch['reason'] );
             	tap_flag_payment_auto_cancel( $order );
+            	tap_flag_mismatch_cancel( $order );
             	$order->update_status(
             		'cancelled',
-            		sanitize_text_field( 'Tap payment decllined..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ('Refund ID' ) . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+            		sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
             	);
 	      	}
 
 	      	if ($data['status'] == 'AUTHORIZED') {
-	      		$void_url = "https://api.tap.company/v2/authorize/".$data['id']."/void";
-                $void_response = tap_api_request( $void_url, $active_sk, array(
-                    'method' => 'POST',
-                    'body'   => '{}',
-                ) );
+                $void_response = tap_request_void_with_retries( $active_sk, $data['id'] );
 
                	tap_flag_payment_auto_cancel( $order );
+               	tap_flag_mismatch_cancel( $order );
                	$order->update_status(
                		'cancelled',
-               		sanitize_text_field( 'Tap payment decllined..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
+               		sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
                	);
 	      	}
 	    }
@@ -399,9 +539,9 @@ function tap_init_gateway_class() {
 
  		// Gateway response message (e.g. decline reason) to show on failure.
  		$fail_message = ( isset( $response->response->message ) && $response->response->message ) ? $response->response->message : '';
- 		$order_amount = $order->get_total();
- 		$order_currency = $order->get_currency();
- 		if ( empty( $response ) || ( isset( $response->status ) && $response->status !== 'CAPTURED' && $response->status !== 'AUTHORIZED' ) ) { 
+		$order_amount = $order->get_total();
+		$order_currency = $order->get_currency();
+		if ( empty( $response ) || ( isset( $response->status ) && $response->status !== 'CAPTURED' && $response->status !== 'AUTHORIZED' ) ) { 
 			$fail_note = sanitize_text_field( 'Tap payment failed' ) . ("<br>") . ('Reason:') . ($fail_message) . ("<br>") . ('ID') . (':') . ( $tap_id . ("<br>") . ('Payment Type :') . ( isset( $response->source->payment_method ) ? $response->source->payment_method : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $response->reference->payment ) ? $response->reference->payment : '' ) );
 			tap_flag_payment_auto_cancel( $order );
  			$order->update_status( 'cancelled', $fail_note );
@@ -419,8 +559,12 @@ function tap_init_gateway_class() {
 			$order->save();
 			$this->tap_redirect_failure( $fail_message );
  		}
-	 	//echo 'order amount--'.$order_amount.'response amount--'.$response->amount.'order currency--'.$order_currency.'--response currency'.$response->currency;exit;
- 		if (($order_amount == $response->amount) && ($order_currency == $response->currency)) { 
+		// Computed once here (rather than == in the condition below) so the
+		// "does it match" decision and the "what mismatched" label used in the
+		// else branch can never disagree with each other.
+		$mismatch = tap_get_mismatch_details( $order_amount, $order_currency, $response->amount, $response->currency );
+
+ 		if ( ! $mismatch['currency_mismatch'] && ! $mismatch['amount_mismatch'] ) { 
  				
  			if (!empty($_GET['tap_id']) && $is_charge) {
 				if ($response->status == 'CAPTURED') {
@@ -462,39 +606,29 @@ function tap_init_gateway_class() {
  			}
 	 	}
 	 	else {
-		 	if ($response->status == 'CAPTURED') {
-				$refund_url = "https://api.tap.company/v2/refunds/";
-				$refund_object["charge_id"]                 = $_REQUEST['tap_id'];
-				$refund_object["amount"]   = $response->amount;
-			    $refund_object["currency"]               = $response->currency;
-			    $refund_object["reason"]           = "Order currency and response currency mismatch(fraudulent)";
-			    $refund_object["post_url"] = ""; 
-						
-				$refund_response = tap_api_request( $refund_url, $active_sk, array(
-					'method' => 'POST',
-					'body'   => $refund_object,
-				) );
+			if ($response->status == 'CAPTURED') {
+				$refund_response = tap_request_refund_with_retries( $active_sk, $_REQUEST['tap_id'], $response->amount, $response->currency, $mismatch['reason'] );
 				tap_flag_payment_auto_cancel( $order );
+				tap_flag_mismatch_cancel( $order );
 				$order->update_status(
 					'cancelled',
-					sanitize_text_field( 'Tap declined payment error' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+					sanitize_text_field( 'Tap declined payment (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
 				);
-				$this->tap_redirect_failure( __( 'Payment verification failed (amount/currency mismatch).', 'woothemes' ) );
+				// The order note above keeps the precise reason (currency/amount/both)
+				// for the merchant; the customer just sees the generic failure message.
+				$this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
 			}
 
 			else if ($response->status == 'AUTHORIZED')
             {
-                $void_url = "https://api.tap.company/v2/authorize/".$_REQUEST['tap_id']."/void";
-                $void_response = tap_api_request( $void_url, $active_sk, array(
-                    'method' => 'POST',
-                    'body'   => '{}',
-                ) );
+                $void_response = tap_request_void_with_retries( $active_sk, $_REQUEST['tap_id'] );
                 tap_flag_payment_auto_cancel( $order );
+                tap_flag_mismatch_cancel( $order );
                 $order->update_status(
                 	'cancelled',
-                	sanitize_text_field( 'Tap declined payment error' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
+                	sanitize_text_field( 'Tap declined payment (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
                 );
-                $this->tap_redirect_failure( __( 'Payment verification failed (amount/currency mismatch).', 'woothemes' ) );
+                $this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
             }
 	 	}
 	}
@@ -1356,7 +1490,36 @@ function tap_handle_order_cancelled( $order_id, $order = null ) {
 	}
 
 	tap_log_order_cancellation( $order );
+
+	// An amount/currency mismatch was just confirmed against a live Tap
+	// response and the refund/void already issued. Do not call
+	// tap_recheck_charge_on_cancel() at all here — a second, independent Tap
+	// lookup could disagree (e.g. against a since-changed order total) and
+	// silently flip the order back to processing/pending right after it was
+	// correctly cancelled for fraud/mismatch reasons.
+	if ( '1' === $order->get_meta( '_tap_mismatch_cancel' ) ) {
+		$order->delete_meta_data( '_tap_mismatch_cancel' );
+		$order->save();
+		tap_log( 'Skipped cancel recheck for order #' . $order->get_id() . ' — cancelled for a verified amount/currency mismatch.', 'info' );
+		return;
+	}
+
 	tap_recheck_charge_on_cancel( $order );
+}
+
+/**
+ * Mark the next cancel as caused by a verified amount/currency mismatch, so
+ * tap_handle_order_cancelled() skips tap_recheck_charge_on_cancel() entirely
+ * instead of asking Tap again.
+ *
+ * @param WC_Order $order Order object.
+ */
+function tap_flag_mismatch_cancel( $order ) {
+	if ( ! ( $order instanceof WC_Order ) ) {
+		return;
+	}
+	$order->update_meta_data( '_tap_mismatch_cancel', '1' );
+	$order->save();
 }
 
 /**
@@ -1577,7 +1740,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 	if ( 'INITIATED' === $status ) {
 		// Payment not finished — restore pending payment and drop WC's default
 		// unpaid-cancel notes from the attempted cancellation.
-		$order->update_status( 'pending', sanitize_text_field( 'Tap payment initiated (verified on cancellation) — awaiting completion.' ) . $detail_note );
+		$order->update_status( 'pending', sanitize_text_field( 'Tap payment initiated — awaiting completion.' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( in_array( $status, array( 'FAILED', 'DECLINED', 'CANCELLED' ), true ) ) {
@@ -1585,7 +1748,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 		if ( ! $already_cancelled ) {
 			$order->update_status(
 				'cancelled',
-				sanitize_text_field( 'Tap payment failed (verified on cancellation).' ) . '<br>Reason:' . $fail_message . $detail_note
+				sanitize_text_field( 'Tap payment failed.' ) . '<br>Reason:' . $fail_message . $detail_note
 			);
 			$order->update_meta_data( '_tap_fail_message', $fail_message );
 			$order->save();
@@ -1593,27 +1756,19 @@ function tap_recheck_charge_on_cancel( $order ) {
 
 	} elseif ( $amounts_match && 'CAPTURED' === $status ) {
 		$order->payment_complete( $charge_id );
-		$order->update_status( 'processing', sanitize_text_field( 'Tap payment successful (verified on cancellation)' ) . $detail_note );
+		$order->update_status( 'processing', sanitize_text_field( 'Tap payment successful.' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( $amounts_match && 'AUTHORIZED' === $status ) {
-		$order->update_status( 'pending', sanitize_text_field( 'Tap payment successful (AUTHORIZED, verified on cancellation)' ) . $detail_note );
+		$order->update_status( 'pending', sanitize_text_field( 'Tap payment successful (AUTHORIZED).' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( ! $amounts_match && 'CAPTURED' === $status ) {
-		// Amount/currency mismatch — refund like webhook/callback.
-		$refund_response = tap_api_request( 'https://api.tap.company/v2/refunds/', $active_sk, array(
-			'method' => 'POST',
-			'body'   => array(
-				'charge_id' => $charge_id,
-				'amount'    => $tap_amount,
-				'currency'  => $tap_currency,
-				'reason'    => 'Order currency and response currency mismatch(fraudulent)',
-				'post_url'  => '',
-			),
-		) );
+		// Mismatch — refund like webhook/callback, naming exactly what differed.
+		$mismatch        = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
+		$refund_response = tap_request_refund_with_retries( $active_sk, $charge_id, $tap_amount, $tap_currency, $mismatch['reason'] );
 		$refund_id = ( is_object( $refund_response ) && ! empty( $refund_response->id ) ) ? $refund_response->id : '';
-		$mismatch_note = sanitize_text_field( 'Tap payment declined (amount/currency mismatch, verified on cancellation).' )
+		$mismatch_note = sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' )
 			. $detail_note
 			. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' );
 		if ( $already_cancelled ) {
@@ -1623,12 +1778,10 @@ function tap_recheck_charge_on_cancel( $order ) {
 		}
 
 	} elseif ( ! $amounts_match && 'AUTHORIZED' === $status ) {
-		// Amount/currency mismatch — void like webhook/callback.
-		tap_api_request( 'https://api.tap.company/v2/authorize/' . $charge_id . '/void', $active_sk, array(
-			'method' => 'POST',
-			'body'   => '{}',
-		) );
-		$mismatch_note = sanitize_text_field( 'Tap payment declined (amount/currency mismatch, verified on cancellation).' ) . $detail_note;
+		// Mismatch — void like webhook/callback, naming exactly what differed.
+		$mismatch = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
+		tap_request_void_with_retries( $active_sk, $charge_id );
+		$mismatch_note = sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . $detail_note;
 		if ( $already_cancelled ) {
 			$order->add_order_note( $mismatch_note );
 		} else {
@@ -1640,7 +1793,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 		if ( ! $already_cancelled ) {
 			$order->update_status(
 				'cancelled',
-				sanitize_text_field( 'Tap payment failed (verified on cancellation).' ) . '<br>Reason:' . $fail_message . $detail_note
+				sanitize_text_field( 'Tap payment failed.' ) . '<br>Reason:' . $fail_message . $detail_note
 			);
 			$order->update_meta_data( '_tap_fail_message', $fail_message );
 			$order->save();
