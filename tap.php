@@ -54,6 +54,39 @@ function tap_map_charge_status_to_order_status( $tap_status ) {
 }
 
 /**
+ * Re-add every line item from a cancelled/failed order back into the
+ * customer's current WooCommerce cart, so they don't lose their selections
+ * and can retry checkout without re-picking products/variations manually.
+ *
+ * @param WC_Order $order Order whose items should be restored to the cart.
+ * @return void
+ */
+function tap_restore_order_items_to_cart( $order ) {
+	if ( ! ( $order instanceof WC_Order ) || ! function_exists( 'WC' ) || ! WC()->cart ) {
+		return;
+	}
+	// Guard against re-adding items every time a failure/cancelled order's
+	// page is reloaded (browser back button, refresh, revisiting the
+	// thank-you page URL, etc.) — restore once per order only.
+	if ( '1' === $order->get_meta( '_tap_cart_restored' ) ) {
+		return;
+	}
+	foreach ( $order->get_items() as $item ) {
+		$product_id           = $item->get_product_id();
+		$product_quantity     = $item->get_quantity();
+		$product_variation_id = $item->get_variation_id();
+		$variation_attributes = array();
+		if ( $product_variation_id ) {
+			$variation             = new WC_Product_Variation( $product_variation_id );
+			$variation_attributes  = $variation->get_variation_attributes();
+		}
+		WC()->cart->add_to_cart( $product_id, $product_quantity, $product_variation_id, $variation_attributes );
+	}
+	$order->update_meta_data( '_tap_cart_restored', '1' );
+	$order->save();
+}
+
+/**
  * Write a message to the WooCommerce logs (WooCommerce > Status > Logs) under
  * the "tap" source. Falls back to PHP's error_log() when WooCommerce logging is
  * unavailable.
@@ -582,7 +615,12 @@ function tap_init_gateway_class() {
 		$active_sk = '';	
 
 		$order = wc_get_order( $order_id );
-		if($order->get_status() == 'cancelled'){
+		if ( in_array( $order->get_status(), array( 'cancelled', 'failed' ), true ) ) {
+			// The order may have already been cancelled/failed by the webhook
+			// (a server-to-server call with no access to the customer's cart
+			// session), so this thank-you page load is the first real chance
+			// to put the items back in the customer's cart.
+			tap_restore_order_items_to_cart( $order );
 			$this->tap_redirect_failure( $order->get_meta( '_tap_fail_message' ) );
 		}
 		
@@ -606,15 +644,7 @@ function tap_init_gateway_class() {
 		// tap_id. Handle that BEFORE any Tap API call, otherwise a null response
 		// falls through to the generic "Transaction Failed" path.
 		if ( empty( $tap_id ) ) {
-			$items = $order->get_items();
-			foreach ( $items as $item ) {
-				$product_id           = $item->get_product_id();
-				$product_quantity     = $item->get_quantity();
-				$product_variation_id = $item->get_variation_id();
-				$variation            = new WC_Product_Variation( $product_variation_id );
-				$variationName        = implode( ' / ', $variation->get_variation_attributes() );
-				$woocommerce->cart->add_to_cart( $product_id, $product_quantity, $product_variation_id, $variationName );
-			}
+			tap_restore_order_items_to_cart( $order );
 
 			$failover_msg = isset( $_GET['tap_failover_msg'] ) ? sanitize_text_field( wp_unslash( $_GET['tap_failover_msg'] ) ) : '';
 			if ( '' === trim( $failover_msg ) ) {
@@ -647,16 +677,7 @@ function tap_init_gateway_class() {
 			$fail_note = sanitize_text_field( $mapped['note'] ) . ("<br>") . ('Reason:') . ($fail_message) . ("<br>") . ('ID') . (':') . ( $tap_id . ("<br>") . ('Payment Type :') . ( isset( $response->source->payment_method ) ? $response->source->payment_method : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $response->reference->payment ) ? $response->reference->payment : '' ) );
 			tap_flag_payment_auto_cancel( $order );
  			$order->update_status( $mapped['status'], $fail_note );
-			$items = $order->get_items();
-	 		foreach ( $items as $item ) {
-	    		$product_name = $item->get_name();
-	    		$product_quantity = $item->get_quantity();
-	   		 	$product_id = $item->get_product_id();
-	    		$product_variation_id = $item->get_variation_id();
-	    		$variation = new WC_Product_Variation($product_variation_id);
-	    		$variationName = implode(" / ", $variation->get_variation_attributes());
-	    		$woocommerce->cart->add_to_cart( $product_id, $product_quantity, $product_variation_id , $variationName);
-			}
+			tap_restore_order_items_to_cart( $order );
 			$order->update_meta_data( '_tap_fail_message', $fail_message );
 			$order->save();
 			$this->tap_redirect_failure( $fail_message );
@@ -704,6 +725,7 @@ function tap_init_gateway_class() {
 						$order->update_status( 'cancelled', $fail_message ? $fail_message : sanitize_text_field( 'Payment failed' ) );
 						$order->update_meta_data( '_tap_fail_message', $fail_message );
 						$order->save();
+						tap_restore_order_items_to_cart( $order );
 						$this->tap_redirect_failure( $fail_message );
 				}
  			}
@@ -721,6 +743,7 @@ function tap_init_gateway_class() {
 				if ( ! $refund_succeeded ) {
 					tap_add_fraud_alert_note( $order, 'refund', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
 				}
+				tap_restore_order_items_to_cart( $order );
 				// The order note above keeps the precise reason (currency/amount/both)
 				// for the merchant; the customer just sees the generic failure message.
 				$this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
@@ -739,6 +762,7 @@ function tap_init_gateway_class() {
                 if ( ! $void_succeeded ) {
                 	tap_add_fraud_alert_note( $order, 'void', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
                 }
+                tap_restore_order_items_to_cart( $order );
                 $this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
             }
 	 	}
