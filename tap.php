@@ -21,6 +21,36 @@ function tap_add_gateway_class( $gateways ) {
 }
 
 /**
+ * Map a terminal Tap charge/authorization status to the closest-matching
+ * native WooCommerce order status, plus the note describing what happened.
+ * Used by the webhook, the thank-you page callback, and the cancel recheck so
+ * all three agree on the same mapping — no custom order status is registered;
+ * everything maps onto WooCommerce's own built-in statuses:
+ *
+ *   Tap status   WooCommerce status
+ *   ----------   ------------------
+ *   FAILED    -> failed     (WooCommerce's native status)
+ *   DECLINED  -> failed     (closest native match; WooCommerce has no "declined")
+ *   CANCELLED -> cancelled  (WooCommerce's native status)
+ *   anything else -> cancelled (safe default; unrecognised Tap status)
+ *
+ * @param string $tap_status Tap status (e.g. FAILED, DECLINED, CANCELLED).
+ * @return array{status: string, note: string}
+ */
+function tap_map_charge_status_to_order_status( $tap_status ) {
+	switch ( strtoupper( (string) $tap_status ) ) {
+		case 'FAILED':
+			return array( 'status' => 'failed', 'note' => 'Tap payment failed.' );
+		case 'DECLINED':
+			return array( 'status' => 'failed', 'note' => 'Tap payment declined.' );
+		case 'CANCELLED':
+			return array( 'status' => 'cancelled', 'note' => 'Tap payment was cancelled.' );
+		default:
+			return array( 'status' => 'cancelled', 'note' => 'Tap payment failed.' );
+	}
+}
+
+/**
  * Write a message to the WooCommerce logs (WooCommerce > Status > Logs) under
  * the "tap" source. Falls back to PHP's error_log() when WooCommerce logging is
  * unavailable.
@@ -344,7 +374,6 @@ function tap_init_gateway_class() {
 		}
 
 		public function webhook($order_id) {
-			exit;
 			$data = json_decode(file_get_contents("php://input"), true);
         	$headers = apache_request_headers();
         	$header = getallheaders();
@@ -446,8 +475,24 @@ function tap_init_gateway_class() {
 	 * already started (e.g. from within the thank-you page template), where a
 	 * normal header redirect would silently fail. An optional gateway response
 	 * message is carried through so it can be shown on the failure page.
+	 *
+	 * The message is stored as a WooCommerce session notice (in addition to
+	 * being passed as a URL query arg) because the query-arg alone is not
+	 * reliable here: when no custom failure page is configured, the fallback
+	 * destination is the checkout URL, and WooCommerce's own
+	 * `wc_template_redirect()` bounces an empty-cart checkout request straight
+	 * to the plain cart URL (`wp_safe_redirect( wc_get_cart_url() )`) with no
+	 * query args preserved — which silently swallows tap_msg/tap_payment
+	 * before our `the_content` filter ever runs. A session notice survives
+	 * that extra redirect since WooCommerce prints it via wc_print_notices()
+	 * wherever the customer actually lands (cart, checkout, or failure page).
 	 */
 	public function tap_redirect_failure( $message = '' ) {
+		$notice_message = ( '' !== trim( (string) $message ) ) ? $message : __( 'Transaction Failed', 'woothemes' );
+		if ( function_exists( 'wc_add_notice' ) ) {
+			wc_add_notice( $notice_message, 'error' );
+		}
+
 		$url = $this->tap_get_failure_url( $message );
 		if ( ! headers_sent() ) {
 			wp_safe_redirect( $url );
@@ -562,6 +607,7 @@ function tap_init_gateway_class() {
 		// Computed once here (rather than == in the condition below) so the
 		// "does it match" decision and the "what mismatched" label used in the
 		// else branch can never disagree with each other.
+
 		$mismatch = tap_get_mismatch_details( $order_amount, $order_currency, $response->amount, $response->currency );
 
  		if ( ! $mismatch['currency_mismatch'] && ! $mismatch['amount_mismatch'] ) { 
@@ -1744,15 +1790,19 @@ function tap_recheck_charge_on_cancel( $order ) {
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( in_array( $status, array( 'FAILED', 'DECLINED', 'CANCELLED' ), true ) ) {
-		// Stay cancelled; skip extra notes if thank-you/webhook already cancelled.
-		if ( ! $already_cancelled ) {
-			$order->update_status(
-				'cancelled',
-				sanitize_text_field( 'Tap payment failed.' ) . '<br>Reason:' . $fail_message . $detail_note
-			);
-			$order->update_meta_data( '_tap_fail_message', $fail_message );
-			$order->save();
+		// Map to WooCommerce's closest native status (failed/cancelled) and
+		// make sure a note is always recorded, even when the mapped status
+		// is the same one the order is already in (update_status() is a
+		// no-op — including skipping the note — when from === to).
+		$mapped       = tap_map_charge_status_to_order_status( $status );
+		$status_note  = sanitize_text_field( $mapped['note'] ) . '<br>Reason:' . $fail_message . $detail_note;
+		if ( $mapped['status'] === $order->get_status() ) {
+			$order->add_order_note( $status_note );
+		} else {
+			$order->update_status( $mapped['status'], $status_note );
 		}
+		$order->update_meta_data( '_tap_fail_message', $fail_message );
+		$order->save();
 
 	} elseif ( $amounts_match && 'CAPTURED' === $status ) {
 		$order->payment_complete( $charge_id );
@@ -1789,15 +1839,16 @@ function tap_recheck_charge_on_cancel( $order ) {
 		}
 
 	} else {
-		// Other non-success statuses — same as webhook/callback failure.
-		if ( ! $already_cancelled ) {
-			$order->update_status(
-				'cancelled',
-				sanitize_text_field( 'Tap payment failed.' ) . '<br>Reason:' . $fail_message . $detail_note
-			);
-			$order->update_meta_data( '_tap_fail_message', $fail_message );
-			$order->save();
+		// Other/unrecognised non-success statuses — safe default mapping.
+		$mapped      = tap_map_charge_status_to_order_status( $status );
+		$status_note = sanitize_text_field( $mapped['note'] ) . '<br>Reason:' . $fail_message . $detail_note;
+		if ( $mapped['status'] === $order->get_status() ) {
+			$order->add_order_note( $status_note );
+		} else {
+			$order->update_status( $mapped['status'], $status_note );
 		}
+		$order->update_meta_data( '_tap_fail_message', $fail_message );
+		$order->save();
 	}
 	return;
 }
