@@ -32,9 +32,10 @@ function tap_add_gateway_class( $gateways ) {
  *   FAILED    -> failed     (WooCommerce's native status)
  *   DECLINED  -> failed     (closest native match; WooCommerce has no "declined")
  *   CANCELLED -> cancelled  (WooCommerce's native status)
+ *   ABANDONED -> cancelled  (customer left checkout without completing payment)
  *   anything else -> cancelled (safe default; unrecognised Tap status)
  *
- * @param string $tap_status Tap status (e.g. FAILED, DECLINED, CANCELLED).
+ * @param string $tap_status Tap status (e.g. FAILED, DECLINED, CANCELLED, ABANDONED).
  * @return array{status: string, note: string}
  */
 function tap_map_charge_status_to_order_status( $tap_status ) {
@@ -45,6 +46,8 @@ function tap_map_charge_status_to_order_status( $tap_status ) {
 			return array( 'status' => 'failed', 'note' => 'Payment declined.' );
 		case 'CANCELLED':
 			return array( 'status' => 'cancelled', 'note' => 'Payment was cancelled.' );
+		case 'ABANDONED':
+			return array( 'status' => 'cancelled', 'note' => 'Payment was abandoned.' );
 		default:
 			return array( 'status' => 'cancelled', 'note' => 'Payment failed.' );
 	}
@@ -196,6 +199,42 @@ function tap_get_mismatch_details( $order_amount, $order_currency, $response_amo
 		'amount_mismatch'   => $amount_mismatch,
 		'label'             => $label,
 		'reason'            => $reason,
+	);
+}
+
+/**
+ * When a mismatch-triggered refund/void could not be completed even after
+ * all retry attempts (Tap API down, rejected, etc.), leave a highly visible,
+ * separate order note calling out the suspected fraud with the charge amount
+ * and other details — so it doesn't just silently vanish into the regular
+ * cancellation note and a human can step in to refund/void manually.
+ *
+ * @param WC_Order     $order          Order being cancelled.
+ * @param string       $action         'refund' or 'void'.
+ * @param array        $mismatch       Result of tap_get_mismatch_details().
+ * @param string       $charge_id      Tap charge/authorization id.
+ * @param float|string $tap_amount     Amount actually charged/authorized at Tap.
+ * @param string       $tap_currency   Currency actually charged/authorized at Tap.
+ * @param float|string $order_amount   Order's own total.
+ * @param string       $order_currency Order's own currency.
+ * @return void
+ */
+function tap_add_fraud_alert_note( $order, $action, $mismatch, $charge_id, $tap_amount, $tap_currency, $order_amount, $order_currency ) {
+	if ( ! ( $order instanceof WC_Order ) ) {
+		return;
+	}
+	$verb = ( 'void' === $action ) ? 'Void' : 'Refund';
+	$note = sanitize_text_field( '⚠ SUSPECTED FRAUD — automatic ' . strtolower( $verb ) . ' failed after 3 attempts. Manual review required.' )
+		. '<br>Reason:' . $mismatch['label']
+		. '<br>Charge ID:' . $charge_id
+		. '<br>Charged Amount:' . $tap_amount . ' ' . strtoupper( (string) $tap_currency )
+		. '<br>Order Amount:' . $order_amount . ' ' . strtoupper( (string) $order_currency );
+	$order->add_order_note( $note );
+	tap_log(
+		$verb . ' for charge ' . $charge_id . ' failed after all retries on order #' . $order->get_id()
+		. ' (' . $mismatch['label'] . ', charged ' . $tap_amount . ' ' . strtoupper( (string) $tap_currency )
+		. ' vs order ' . $order_amount . ' ' . strtoupper( (string) $order_currency ) . ') — suspected fraud, flagged for manual review.',
+		'error'
 	);
 }
 
@@ -397,10 +436,13 @@ function tap_init_gateway_class() {
       		
 
         	if ($status !== 'CAPTURED' && $status !== 'AUTHORIZED') { 
+        		// Map to WooCommerce's closest native status (failed/cancelled) so
+        		// DECLINED/FAILED/CANCELLED/ABANDONED land on the right status.
+        		$mapped = tap_map_charge_status_to_order_status( $status );
         		tap_flag_payment_auto_cancel( $order );
         		$order->update_status(
-        			'cancelled',
-        			sanitize_text_field( 'Payment failed..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
+        			$mapped['status'],
+        			sanitize_text_field( $mapped['note'] ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
         		);
         	}
 
@@ -424,17 +466,22 @@ function tap_init_gateway_class() {
 	      }
 	    else {
 	      	if ($data['status'] == 'CAPTURED') {
-                $refund_response = tap_request_refund_with_retries( $active_sk, $data['id'], $data['amount'], $data['currency'], $mismatch['reason'] );
+                $refund_response  = tap_request_refund_with_retries( $active_sk, $data['id'], $data['amount'], $data['currency'], $mismatch['reason'] );
+                $refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
             	tap_flag_payment_auto_cancel( $order );
             	tap_flag_mismatch_cancel( $order );
             	$order->update_status(
             		'cancelled',
             		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
             	);
+            	if ( ! $refund_succeeded ) {
+            		tap_add_fraud_alert_note( $order, 'refund', $mismatch, $data['id'], $data['amount'], $data['currency'], $order_amount, $order_currency );
+            	}
 	      	}
 
 	      	if ($data['status'] == 'AUTHORIZED') {
-                $void_response = tap_request_void_with_retries( $active_sk, $data['id'] );
+                $void_response  = tap_request_void_with_retries( $active_sk, $data['id'] );
+                $void_succeeded = is_object( $void_response ) && isset( $void_response->status ) && 'VOID' === strtoupper( $void_response->status );
 
                	tap_flag_payment_auto_cancel( $order );
                	tap_flag_mismatch_cancel( $order );
@@ -442,6 +489,9 @@ function tap_init_gateway_class() {
                		'cancelled',
                		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
                	);
+               	if ( ! $void_succeeded ) {
+               		tap_add_fraud_alert_note( $order, 'void', $mismatch, $data['id'], $data['amount'], $data['currency'], $order_amount, $order_currency );
+               	}
 	      	}
 	    }
   
@@ -660,13 +710,17 @@ function tap_init_gateway_class() {
 	 	}
 	 	else {
 			if ($response->status == 'CAPTURED') {
-				$refund_response = tap_request_refund_with_retries( $active_sk, $_REQUEST['tap_id'], $response->amount, $response->currency, $mismatch['reason'] );
+				$refund_response  = tap_request_refund_with_retries( $active_sk, $_REQUEST['tap_id'], $response->amount, $response->currency, $mismatch['reason'] );
+				$refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
 				tap_flag_payment_auto_cancel( $order );
 				tap_flag_mismatch_cancel( $order );
 				$order->update_status(
 					'cancelled',
 					sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
 				);
+				if ( ! $refund_succeeded ) {
+					tap_add_fraud_alert_note( $order, 'refund', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
+				}
 				// The order note above keeps the precise reason (currency/amount/both)
 				// for the merchant; the customer just sees the generic failure message.
 				$this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
@@ -674,13 +728,17 @@ function tap_init_gateway_class() {
 
 			else if ($response->status == 'AUTHORIZED')
             {
-                $void_response = tap_request_void_with_retries( $active_sk, $_REQUEST['tap_id'] );
+                $void_response  = tap_request_void_with_retries( $active_sk, $_REQUEST['tap_id'] );
+                $void_succeeded = is_object( $void_response ) && isset( $void_response->status ) && 'VOID' === strtoupper( $void_response->status );
                 tap_flag_payment_auto_cancel( $order );
                 tap_flag_mismatch_cancel( $order );
                 $order->update_status(
                 	'cancelled',
                 	sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
                 );
+                if ( ! $void_succeeded ) {
+                	tap_add_fraud_alert_note( $order, 'void', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
+                }
                 $this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
             }
 	 	}
@@ -1796,7 +1854,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 		$order->update_status( 'pending', sanitize_text_field( 'Payment initiated — awaiting completion.' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
-	} elseif ( in_array( $status, array( 'FAILED', 'DECLINED', 'CANCELLED' ), true ) ) {
+	} elseif ( in_array( $status, array( 'FAILED', 'DECLINED', 'CANCELLED', 'ABANDONED' ), true ) ) {
 		// Map to WooCommerce's closest native status (failed/cancelled) and
 		// make sure a note is always recorded, even when the mapped status
 		// is the same one the order is already in (update_status() is a
@@ -1822,10 +1880,11 @@ function tap_recheck_charge_on_cancel( $order ) {
 
 	} elseif ( ! $amounts_match && 'CAPTURED' === $status ) {
 		// Mismatch — refund like webhook/callback, naming exactly what differed.
-		$mismatch        = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
-		$refund_response = tap_request_refund_with_retries( $active_sk, $charge_id, $tap_amount, $tap_currency, $mismatch['reason'] );
-		$refund_id = ( is_object( $refund_response ) && ! empty( $refund_response->id ) ) ? $refund_response->id : '';
-		$mismatch_note = sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' )
+		$mismatch         = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
+		$refund_response  = tap_request_refund_with_retries( $active_sk, $charge_id, $tap_amount, $tap_currency, $mismatch['reason'] );
+		$refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
+		$refund_id        = $refund_succeeded ? $refund_response->id : '';
+		$mismatch_note = sanitize_text_field( 'Payment failed (' . $mismatch['label'] . ').' )
 			. $detail_note
 			. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' );
 		if ( $already_cancelled ) {
@@ -1833,16 +1892,23 @@ function tap_recheck_charge_on_cancel( $order ) {
 		} else {
 			$order->update_status( 'cancelled', $mismatch_note );
 		}
+		if ( ! $refund_succeeded ) {
+			tap_add_fraud_alert_note( $order, 'refund', $mismatch, $charge_id, $tap_amount, $tap_currency, $order->get_total(), $order->get_currency() );
+		}
 
 	} elseif ( ! $amounts_match && 'AUTHORIZED' === $status ) {
 		// Mismatch — void like webhook/callback, naming exactly what differed.
-		$mismatch = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
-		tap_request_void_with_retries( $active_sk, $charge_id );
-		$mismatch_note = sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . $detail_note;
+		$mismatch       = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
+		$void_response  = tap_request_void_with_retries( $active_sk, $charge_id );
+		$void_succeeded = is_object( $void_response ) && isset( $void_response->status ) && 'VOID' === strtoupper( $void_response->status );
+		$mismatch_note = sanitize_text_field( 'Payment failed (' . $mismatch['label'] . ').' ) . $detail_note;
 		if ( $already_cancelled ) {
 			$order->add_order_note( $mismatch_note );
 		} else {
 			$order->update_status( 'cancelled', $mismatch_note );
+		}
+		if ( ! $void_succeeded ) {
+			tap_add_fraud_alert_note( $order, 'void', $mismatch, $charge_id, $tap_amount, $tap_currency, $order->get_total(), $order->get_currency() );
 		}
 
 	} else {
