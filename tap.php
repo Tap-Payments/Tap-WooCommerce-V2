@@ -40,13 +40,13 @@ function tap_add_gateway_class( $gateways ) {
 function tap_map_charge_status_to_order_status( $tap_status ) {
 	switch ( strtoupper( (string) $tap_status ) ) {
 		case 'FAILED':
-			return array( 'status' => 'failed', 'note' => 'Tap payment failed.' );
+			return array( 'status' => 'failed', 'note' => 'Payment failed.' );
 		case 'DECLINED':
-			return array( 'status' => 'failed', 'note' => 'Tap payment declined.' );
+			return array( 'status' => 'failed', 'note' => 'Payment declined.' );
 		case 'CANCELLED':
-			return array( 'status' => 'cancelled', 'note' => 'Tap payment was cancelled.' );
+			return array( 'status' => 'cancelled', 'note' => 'Payment was cancelled.' );
 		default:
-			return array( 'status' => 'cancelled', 'note' => 'Tap payment failed.' );
+			return array( 'status' => 'cancelled', 'note' => 'Payment failed.' );
 	}
 }
 
@@ -400,7 +400,7 @@ function tap_init_gateway_class() {
         		tap_flag_payment_auto_cancel( $order );
         		$order->update_status(
         			'cancelled',
-        			sanitize_text_field( 'Tap payment failed..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
+        			sanitize_text_field( 'Payment failed..' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
         		);
         	}
 
@@ -412,14 +412,14 @@ function tap_init_gateway_class() {
         	if ( ! $mismatch['currency_mismatch'] && ! $mismatch['amount_mismatch'] ) {
 		        if ($status == 'CAPTURED'){
 		         	$order->update_status('processing');
-		         	$order->add_order_note(sanitize_text_field('Tap payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
+		         	$order->add_order_note(sanitize_text_field('Payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
 		         	$order->reduce_order_stock();
 		         	update_option('webhook_debug', $_GET);
 	         }
 	         else if ($status == 'AUTHORIZED'){
 	         	$order->update_status('pending');
 	         	$order->add_order_note(sanitize_text_field('by post'));
-	         	$order->add_order_note(sanitize_text_field('Tap payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
+	         	$order->add_order_note(sanitize_text_field('Payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
 	         }
 	      }
 	    else {
@@ -429,7 +429,7 @@ function tap_init_gateway_class() {
             	tap_flag_mismatch_cancel( $order );
             	$order->update_status(
             		'cancelled',
-            		sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+            		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
             	);
 	      	}
 
@@ -440,7 +440,7 @@ function tap_init_gateway_class() {
                	tap_flag_mismatch_cancel( $order );
                	$order->update_status(
                		'cancelled',
-               		sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
+               		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
                	);
 	      	}
 	    }
@@ -587,9 +587,16 @@ function tap_init_gateway_class() {
 		$order_amount = $order->get_total();
 		$order_currency = $order->get_currency();
 		if ( empty( $response ) || ( isset( $response->status ) && $response->status !== 'CAPTURED' && $response->status !== 'AUTHORIZED' ) ) { 
-			$fail_note = sanitize_text_field( 'Tap payment failed' ) . ("<br>") . ('Reason:') . ($fail_message) . ("<br>") . ('ID') . (':') . ( $tap_id . ("<br>") . ('Payment Type :') . ( isset( $response->source->payment_method ) ? $response->source->payment_method : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $response->reference->payment ) ? $response->reference->payment : '' ) );
+			// Map to WooCommerce's closest native status here (not just a
+			// blanket 'cancelled') so DECLINED/FAILED/CANCELLED land on the
+			// right status immediately, instead of relying on the cancel
+			// recheck safety net to correct it with a second Tap API call.
+			$mapped    = isset( $response->status )
+				? tap_map_charge_status_to_order_status( $response->status )
+				: array( 'status' => 'cancelled', 'note' => 'Payment failed.' );
+			$fail_note = sanitize_text_field( $mapped['note'] ) . ("<br>") . ('Reason:') . ($fail_message) . ("<br>") . ('ID') . (':') . ( $tap_id . ("<br>") . ('Payment Type :') . ( isset( $response->source->payment_method ) ? $response->source->payment_method : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $response->reference->payment ) ? $response->reference->payment : '' ) );
 			tap_flag_payment_auto_cancel( $order );
- 			$order->update_status( 'cancelled', $fail_note );
+ 			$order->update_status( $mapped['status'], $fail_note );
 			$items = $order->get_items();
 	 		foreach ( $items as $item ) {
 	    		$product_name = $item->get_name();
@@ -618,8 +625,8 @@ function tap_init_gateway_class() {
 					$order->payment_complete($_GET['tap_id']);
 						update_post_meta( $order->id, '_transaction_id', $_GET['tap_id']);
 					$order->set_transaction_id( $_GET['tap_id'] );
-					$order->add_order_note(sanitize_text_field('Tap payment successful').("<br>").('ID').(':'). ($_GET['tap_id'].("<br>").('Payment Type :') . ($response->source->payment_method).("<br>").('Payment Ref:'). ($response->reference->payment)));
-						$order->payment_complete($_GET['tap_id']);
+				$order->add_order_note(sanitize_text_field('Payment successful').("<br>").('ID').(':'). ($_GET['tap_id'].("<br>").('Payment Type :') . ($response->source->payment_method).("<br>").('Payment Ref:'). ($response->reference->payment)));
+					$order->payment_complete($_GET['tap_id']);
 						$woocommerce->cart->empty_cart();
 					if ( $this->success_page_id == "" || $this->success_page_id == 0 ) {
 							$redirect_url = $order->get_checkout_order_received_url();
@@ -633,8 +640,8 @@ function tap_init_gateway_class() {
  			if (!empty($_GET['tap_id']) && $is_authorize) {
 				if ($response->status == 'AUTHORIZED') {
 						$order->update_status('pending');
-						$order->add_order_note(sanitize_text_field('Tap payment successful').("<br>").('ID').(':'). ($_GET['tap_id'].("<br>").('Payment Type :') . ($response->source->payment_method).("<br>").('Payment Ref:'). ($response->reference->payment)));
-						$woocommerce->cart->empty_cart();
+					$order->add_order_note(sanitize_text_field('Payment successful').("<br>").('ID').(':'). ($_GET['tap_id'].("<br>").('Payment Type :') . ($response->source->payment_method).("<br>").('Payment Ref:'). ($response->reference->payment)));
+					$woocommerce->cart->empty_cart();
 						if ( $this->success_page_id == "" || $this->success_page_id == 0 ) {
 							$redirect_url = $order->get_checkout_order_received_url();
 						} else {
@@ -644,7 +651,7 @@ function tap_init_gateway_class() {
 				} 
 				else {
 						tap_flag_payment_auto_cancel( $order );
-						$order->update_status( 'cancelled', $fail_message ? $fail_message : sanitize_text_field( 'Tap payment failed' ) );
+						$order->update_status( 'cancelled', $fail_message ? $fail_message : sanitize_text_field( 'Payment failed' ) );
 						$order->update_meta_data( '_tap_fail_message', $fail_message );
 						$order->save();
 						$this->tap_redirect_failure( $fail_message );
@@ -658,7 +665,7 @@ function tap_init_gateway_class() {
 				tap_flag_mismatch_cancel( $order );
 				$order->update_status(
 					'cancelled',
-					sanitize_text_field( 'Tap declined payment (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+					sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
 				);
 				// The order note above keeps the precise reason (currency/amount/both)
 				// for the merchant; the customer just sees the generic failure message.
@@ -672,7 +679,7 @@ function tap_init_gateway_class() {
                 tap_flag_mismatch_cancel( $order );
                 $order->update_status(
                 	'cancelled',
-                	sanitize_text_field( 'Tap declined payment (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
+                	sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
                 );
                 $this->tap_redirect_failure( __( 'Transaction Failed', 'woothemes' ) );
             }
@@ -1515,7 +1522,7 @@ function tap_maybe_prevent_unpaid_cancel( $should_cancel, $order ) {
 				$order->payment_complete( $charge_id );
 				$order->update_status(
 					'processing',
-					sanitize_text_field( 'Tap payment successful (verified before unpaid cancel).' )
+					sanitize_text_field( 'Payment successful (verified before unpaid cancel).' )
 					. '<br>ID:' . $charge_id
 				);
 			}
@@ -1786,7 +1793,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 	if ( 'INITIATED' === $status ) {
 		// Payment not finished — restore pending payment and drop WC's default
 		// unpaid-cancel notes from the attempted cancellation.
-		$order->update_status( 'pending', sanitize_text_field( 'Tap payment initiated — awaiting completion.' ) . $detail_note );
+		$order->update_status( 'pending', sanitize_text_field( 'Payment initiated — awaiting completion.' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( in_array( $status, array( 'FAILED', 'DECLINED', 'CANCELLED' ), true ) ) {
@@ -1806,11 +1813,11 @@ function tap_recheck_charge_on_cancel( $order ) {
 
 	} elseif ( $amounts_match && 'CAPTURED' === $status ) {
 		$order->payment_complete( $charge_id );
-		$order->update_status( 'processing', sanitize_text_field( 'Tap payment successful.' ) . $detail_note );
+		$order->update_status( 'processing', sanitize_text_field( 'Payment successful.' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( $amounts_match && 'AUTHORIZED' === $status ) {
-		$order->update_status( 'pending', sanitize_text_field( 'Tap payment successful (AUTHORIZED).' ) . $detail_note );
+		$order->update_status( 'pending', sanitize_text_field( 'Payment successful (AUTHORIZED).' ) . $detail_note );
 		tap_remove_attempted_cancel_notes( $order );
 
 	} elseif ( ! $amounts_match && 'CAPTURED' === $status ) {
@@ -1818,7 +1825,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 		$mismatch        = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
 		$refund_response = tap_request_refund_with_retries( $active_sk, $charge_id, $tap_amount, $tap_currency, $mismatch['reason'] );
 		$refund_id = ( is_object( $refund_response ) && ! empty( $refund_response->id ) ) ? $refund_response->id : '';
-		$mismatch_note = sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' )
+		$mismatch_note = sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' )
 			. $detail_note
 			. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' );
 		if ( $already_cancelled ) {
@@ -1831,7 +1838,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 		// Mismatch — void like webhook/callback, naming exactly what differed.
 		$mismatch = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
 		tap_request_void_with_retries( $active_sk, $charge_id );
-		$mismatch_note = sanitize_text_field( 'Tap payment declined (' . $mismatch['label'] . ').' ) . $detail_note;
+		$mismatch_note = sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . $detail_note;
 		if ( $already_cancelled ) {
 			$order->add_order_note( $mismatch_note );
 		} else {
