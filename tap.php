@@ -54,6 +54,82 @@ function tap_map_charge_status_to_order_status( $tap_status ) {
 }
 
 /**
+ * Normalize WooCommerce checkbox/test-mode values.
+ *
+ * @param mixed $value Setting value.
+ * @return bool
+ */
+function tap_setting_is_enabled( $value ) {
+	return in_array( strtolower( (string) $value ), array( '1', 'yes', 'true', 'testmode' ), true );
+}
+
+/**
+ * Keep test and live Tap customer IDs separate: customer tokens created in
+ * one environment must never be sent to the other environment.
+ *
+ * @param mixed $testmode Gateway test-mode setting.
+ * @return string
+ */
+function tap_customer_meta_key( $testmode ) {
+	return tap_setting_is_enabled( $testmode ) ? '_tap_customer_id_test' : '_tap_customer_id_live';
+}
+
+/**
+ * Return a saved Tap customer ID only when Save Cards is enabled and this is
+ * an account order. Guest orders always return an empty string.
+ *
+ * @param WC_Order $order     WooCommerce order.
+ * @param mixed    $save_card Save Cards gateway setting.
+ * @param mixed    $testmode  Gateway test-mode setting.
+ * @return string
+ */
+function tap_get_saved_customer_id( $order, $save_card, $testmode ) {
+	if ( ! ( $order instanceof WC_Order ) || ! tap_setting_is_enabled( $save_card ) ) {
+		return '';
+	}
+	$user_id = (int) $order->get_user_id();
+	if ( $user_id <= 0 ) {
+		return '';
+	}
+	$customer_id = sanitize_text_field( get_user_meta( $user_id, tap_customer_meta_key( $testmode ), true ) );
+	return 0 === strpos( $customer_id, 'cus_' ) ? $customer_id : '';
+}
+
+/**
+ * Save the Tap customer ID returned by a successful charge/authorization for
+ * a registered customer. Never writes user meta for guest orders.
+ *
+ * @param WC_Order    $order     WooCommerce order.
+ * @param object|array $response Tap API response.
+ * @param mixed       $save_card Save Cards gateway setting.
+ * @param mixed       $testmode  Gateway test-mode setting.
+ * @return void
+ */
+function tap_maybe_save_customer_id( $order, $response, $save_card, $testmode ) {
+	if ( ! ( $order instanceof WC_Order ) || ! tap_setting_is_enabled( $save_card ) ) {
+		return;
+	}
+	$user_id = (int) $order->get_user_id();
+	if ( $user_id <= 0 ) {
+		return;
+	}
+
+	$customer_id = '';
+	if ( is_object( $response ) && isset( $response->customer->id ) ) {
+		$customer_id = $response->customer->id;
+	} elseif ( is_array( $response ) && isset( $response['customer']['id'] ) ) {
+		$customer_id = $response['customer']['id'];
+	}
+	$customer_id = sanitize_text_field( (string) $customer_id );
+	if ( 0 !== strpos( $customer_id, 'cus_' ) ) {
+		return;
+	}
+
+	update_user_meta( $user_id, tap_customer_meta_key( $testmode ), $customer_id );
+	tap_log( 'Saved Tap customer ID for WooCommerce user #' . $user_id . '.', 'info' );
+}
+
+/**
  * Re-add every line item from a cancelled/failed order back into the
  * customer's current WooCommerce cart, so they don't lose their selections
  * and can retry checkout without re-picking products/variations manually.
@@ -272,65 +348,107 @@ function tap_add_fraud_alert_note( $order, $action, $mismatch, $charge_id, $tap_
 }
 
 /**
- * Request a Tap refund, retrying if the attempt did not come back with a
- * refund id — e.g. the Tap API is down, times out, or returns bad JSON.
- *
- * There is no reliable way to tell "Tap is unreachable" apart from "Tap
- * rejected the refund" from the response alone, so both are retried the same
- * way; retrying a genuine rejection a couple more times is harmless.
+ * Send a mismatch refund/void through Tap's legacy platform endpoint while
+ * retaining the existing three-attempt retry behavior.
  *
  * @param string       $secret_key   Active Tap secret key.
- * @param string       $charge_id    Charge id being refunded.
- * @param float|string $amount       Refund amount.
- * @param string       $currency     Refund currency.
- * @param string       $reason       Reason sent to Tap.
- * @param int          $max_attempts Total attempts, including the first. Default 3.
- * @return object|null Decoded Tap response from the last attempt, or null if
- *                      the request itself failed on every attempt.
+ * @param string       $tap_id       Charge or authorization ID.
+ * @param string       $type         Either "refund" or "void".
+ * @param float|string $amount       Tap transaction amount.
+ * @param string       $currency     Tap transaction currency.
+ * @param string       $reason       Mismatch reason.
+ * @param int          $max_attempts Total attempts, including the first.
+ * @return object Normalized result containing success, status, id, error,
+ *                request_id, and raw response.
  */
-function tap_request_refund_with_retries( $secret_key, $charge_id, $amount, $currency, $reason, $max_attempts = 3 ) {
-	$refund_url = 'https://api.tap.company/v2/refunds/';
-	$response   = null;
+function tap_request_legacy_adjustment_with_retries( $secret_key, $tap_id, $type, $amount, $currency, $reason, $max_attempts = 3 ) {
+	$type       = ( 'void' === strtolower( (string) $type ) ) ? 'void' : 'refund';
+	$request_id = 'legacy-refund_' . time();
+	$result     = (object) array(
+		'success'    => false,
+		'status'     => '',
+		'id'         => '',
+		'error'      => '',
+		'request_id' => $request_id,
+		'raw'        => null,
+	);
 
 	for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
-		$response = tap_api_request( $refund_url, $secret_key, array(
-			'method' => 'POST',
-			'body'   => array(
-				'charge_id' => $charge_id,
-				'amount'    => $amount,
-				'currency'  => $currency,
-				'reason'    => $reason,
-				'post_url'  => '',
-			),
-		) );
+		$response = tap_api_request(
+			'https://api.tap.company/v2/platform/magento/api/v2/legacy-refund',
+			$secret_key,
+			array(
+				'method'  => 'POST',
+				'headers' => array(
+					'secret_key: ' . $secret_key,
+				),
+				'body'    => array(
+					'request_id'      => $request_id,
+					'tap_id'          => $tap_id,
+					'type'            => $type,
+					'amount'          => (float) $amount,
+					'currency'        => $currency,
+					'reason'          => $reason,
+					'platform'        => 'wordpress',
+					'website_address' => home_url(),
+					'plugin_ver'      => '2.1.1',
+				),
+			)
+		);
 
-		if ( is_object( $response ) && ! empty( $response->id ) ) {
-			if ( $attempt > 1 ) {
-				tap_log( 'Refund for charge ' . $charge_id . ' succeeded on attempt ' . $attempt . '/' . $max_attempts . '.', 'info' );
+		$result->raw = $response;
+		$parts       = is_object( $response )
+			? array(
+				$response,
+				isset( $response->data ) ? $response->data : null,
+				isset( $response->result ) ? $response->result : null,
+				isset( $response->response ) ? $response->response : null,
+			)
+			: array();
+
+		foreach ( $parts as $part ) {
+			if ( ! is_object( $part ) ) {
+				continue;
 			}
-			return $response;
+			if ( isset( $part->status ) && is_string( $part->status ) ) {
+				$candidate_status = strtoupper( $part->status );
+				if ( '' === $result->status || in_array( $candidate_status, array( 'REFUNDED', 'VOID', 'VOIDED' ), true ) ) {
+					$result->status = $candidate_status;
+				}
+			}
+			if ( '' === $result->id && ! empty( $part->id ) ) {
+				$result->id = sanitize_text_field( $part->id );
+			}
 		}
 
-		tap_log( 'Refund attempt ' . $attempt . '/' . $max_attempts . ' failed for charge ' . $charge_id . '.', 'warning' );
+		if ( is_object( $response ) && isset( $response->errors->message ) ) {
+			$result->error = sanitize_text_field( $response->errors->message );
+		}
 
-		// Brief pause before retrying, so a down/overloaded API is not hit
-		// three times back-to-back.
+		$result->success = ( 'refund' === $type && 'REFUNDED' === $result->status )
+			|| ( 'void' === $type && in_array( $result->status, array( 'VOID', 'VOIDED' ), true ) );
+		if ( $result->success ) {
+			if ( $attempt > 1 ) {
+				tap_log( ucfirst( $type ) . ' for ' . $tap_id . ' succeeded on attempt ' . $attempt . '/' . $max_attempts . '; request=' . $request_id . '.', 'info' );
+			}
+			return $result;
+		}
+
+		tap_log( ucfirst( $type ) . ' attempt ' . $attempt . '/' . $max_attempts . ' failed for ' . $tap_id . '; request=' . $request_id . '.', 'warning' );
 		if ( $attempt < $max_attempts ) {
 			sleep( 2 );
 		}
 	}
 
-	tap_log( 'Refund for charge ' . $charge_id . ' failed after ' . $max_attempts . ' attempts; giving up.', 'error' );
-	return $response;
+	tap_log( ucfirst( $type ) . ' for ' . $tap_id . ' failed after ' . $max_attempts . ' attempts; request=' . $request_id . '.', 'error' );
+	return $result;
 }
 
 /**
  * Void a Tap authorization, retrying if the attempt did not come back with a
  * VOID status — e.g. the Tap API is down, times out, or returns bad JSON.
  *
- * Mirrors tap_request_refund_with_retries(), but for authorizations: there is
- * no reliable way to tell "Tap is unreachable" apart from "Tap rejected the
- * void" from the response alone, so both are retried the same way.
+ * This legacy direct-void helper remains for the cancellation recheck path.
  *
  * @param string $secret_key   Active Tap secret key.
  * @param string $auth_id      Authorization id being voided.
@@ -446,6 +564,7 @@ function tap_init_gateway_class() {
 		}
 
 		public function webhook($order_id) {
+			exit;
 			$data = json_decode(file_get_contents("php://input"), true);
         	$headers = apache_request_headers();
         	$header = getallheaders();
@@ -486,12 +605,14 @@ function tap_init_gateway_class() {
 
         	if ( ! $mismatch['currency_mismatch'] && ! $mismatch['amount_mismatch'] ) {
 		        if ($status == 'CAPTURED'){
+		         	tap_maybe_save_customer_id( $order, $data, $this->save_card, $this->testmode );
 		         	$order->update_status('processing');
 		         	$order->add_order_note(sanitize_text_field('Payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
 		         	$order->reduce_order_stock();
 		         	update_option('webhook_debug', $_GET);
 	         }
 	         else if ($status == 'AUTHORIZED'){
+	         	tap_maybe_save_customer_id( $order, $data, $this->save_card, $this->testmode );
 	         	$order->update_status('pending');
 	         	$order->add_order_note(sanitize_text_field('by post'));
 	         	$order->add_order_note(sanitize_text_field('Payment successful..').("<br>").('ID').(':'). ($charge_id.("<br>").('Payment Type :') . ($data['source']['payment_method']).("<br>").('Payment Ref:'). ($data['reference']['payment'])));
@@ -499,13 +620,13 @@ function tap_init_gateway_class() {
 	      }
 	    else {
 	      	if ($data['status'] == 'CAPTURED') {
-                $refund_response  = tap_request_refund_with_retries( $active_sk, $data['id'], $data['amount'], $data['currency'], $mismatch['reason'] );
-                $refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
+                $refund_response  = tap_request_legacy_adjustment_with_retries( $active_sk, $data['id'], 'refund', $data['amount'], $data['currency'], $mismatch['reason'] );
+                $refund_succeeded = $refund_response->success;
             	tap_flag_payment_auto_cancel( $order );
             	tap_flag_mismatch_cancel( $order );
             	$order->update_status(
             		'cancelled',
-            		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+            		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Refund ID') . (':') . $refund_response->id . ("<br>") . ('Request ID:') . $refund_response->request_id )
             	);
             	if ( ! $refund_succeeded ) {
             		tap_add_fraud_alert_note( $order, 'refund', $mismatch, $data['id'], $data['amount'], $data['currency'], $order_amount, $order_currency );
@@ -513,14 +634,14 @@ function tap_init_gateway_class() {
 	      	}
 
 	      	if ($data['status'] == 'AUTHORIZED') {
-                $void_response  = tap_request_void_with_retries( $active_sk, $data['id'] );
-                $void_succeeded = is_object( $void_response ) && isset( $void_response->status ) && 'VOID' === strtoupper( $void_response->status );
+                $void_response  = tap_request_legacy_adjustment_with_retries( $active_sk, $data['id'], 'void', $data['amount'], $data['currency'], $mismatch['reason'] );
+                $void_succeeded = $void_response->success;
 
                	tap_flag_payment_auto_cancel( $order );
                	tap_flag_mismatch_cancel( $order );
                	$order->update_status(
                		'cancelled',
-               		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) )
+               		sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $charge_id . ("<br>") . ('Payment Type :') . ( isset( $data['source']['payment_method'] ) ? $data['source']['payment_method'] : '' ) . ("<br>") . ('Payment Ref:') . ( isset( $data['reference']['payment'] ) ? $data['reference']['payment'] : '' ) . ("<br>") . ('Request ID:') . $void_response->request_id )
                	);
                	if ( ! $void_succeeded ) {
                		tap_add_fraud_alert_note( $order, 'void', $mismatch, $data['id'], $data['amount'], $data['currency'], $order_amount, $order_currency );
@@ -559,20 +680,20 @@ function tap_init_gateway_class() {
 	 * normal header redirect would silently fail. An optional gateway response
 	 * message is carried through so it can be shown on the failure page.
 	 *
-	 * The message is stored as a WooCommerce session notice (in addition to
-	 * being passed as a URL query arg) because the query-arg alone is not
-	 * reliable here: when no custom failure page is configured, the fallback
-	 * destination is the checkout URL, and WooCommerce's own
+	 * When no custom failure page is configured, the message is stored as a
+	 * WooCommerce session notice because the query arg alone is not reliable:
+	 * the fallback destination is the checkout URL, and WooCommerce's own
 	 * `wc_template_redirect()` bounces an empty-cart checkout request straight
 	 * to the plain cart URL (`wp_safe_redirect( wc_get_cart_url() )`) with no
 	 * query args preserved — which silently swallows tap_msg/tap_payment
 	 * before our `the_content` filter ever runs. A session notice survives
-	 * that extra redirect since WooCommerce prints it via wc_print_notices()
-	 * wherever the customer actually lands (cart, checkout, or failure page).
+	 * that extra redirect. On a configured custom failure page, the query-arg
+	 * renderer is used by itself so the same message is not shown twice.
 	 */
 	public function tap_redirect_failure( $message = '' ) {
 		$notice_message = ( '' !== trim( (string) $message ) ) ? $message : __( 'Transaction Failed', 'woothemes' );
-		if ( function_exists( 'wc_add_notice' ) ) {
+		$has_custom_failure_page = ! empty( $this->failer_page_id ) && get_permalink( $this->failer_page_id );
+		if ( ! $has_custom_failure_page && function_exists( 'wc_add_notice' ) ) {
 			wc_add_notice( $notice_message, 'error' );
 		}
 
@@ -662,6 +783,8 @@ function tap_init_gateway_class() {
 			: 'https://api.tap.company/v2/charges/';
 		$response = tap_api_request( $url . $tap_id, $active_sk, array( 'method' => 'GET' ) );
 
+
+
  		// Gateway response message (e.g. decline reason) to show on failure.
  		$fail_message = ( isset( $response->response->message ) && $response->response->message ) ? $response->response->message : '';
 		$order_amount = $order->get_total();
@@ -692,6 +815,7 @@ function tap_init_gateway_class() {
  				
  			if (!empty($_GET['tap_id']) && $is_charge) {
 				if ($response->status == 'CAPTURED') {
+					tap_maybe_save_customer_id( $order, $response, $this->save_card, $this->testmode );
 					$order->update_status('processing');
 					$order->payment_complete($_GET['tap_id']);
 						update_post_meta( $order->id, '_transaction_id', $_GET['tap_id']);
@@ -710,6 +834,7 @@ function tap_init_gateway_class() {
 
  			if (!empty($_GET['tap_id']) && $is_authorize) {
 				if ($response->status == 'AUTHORIZED') {
+						tap_maybe_save_customer_id( $order, $response, $this->save_card, $this->testmode );
 						$order->update_status('pending');
 					$order->add_order_note(sanitize_text_field('Payment successful').("<br>").('ID').(':'). ($_GET['tap_id'].("<br>").('Payment Type :') . ($response->source->payment_method).("<br>").('Payment Ref:'). ($response->reference->payment)));
 					$woocommerce->cart->empty_cart();
@@ -732,13 +857,13 @@ function tap_init_gateway_class() {
 	 	}
 	 	else {
 			if ($response->status == 'CAPTURED') {
-				$refund_response  = tap_request_refund_with_retries( $active_sk, $_REQUEST['tap_id'], $response->amount, $response->currency, $mismatch['reason'] );
-				$refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
+				$refund_response  = tap_request_legacy_adjustment_with_retries( $active_sk, $_REQUEST['tap_id'], 'refund', $response->amount, $response->currency, $mismatch['reason'] );
+				$refund_succeeded = $refund_response->success;
 				tap_flag_payment_auto_cancel( $order );
 				tap_flag_mismatch_cancel( $order );
 				$order->update_status(
 					'cancelled',
-					sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . ( isset( $refund_response->id ) ? $refund_response->id : '' ) )
+					sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Refund ID') . (':') . $refund_response->id . ("<br>") . ('Request ID:') . $refund_response->request_id )
 				);
 				if ( ! $refund_succeeded ) {
 					tap_add_fraud_alert_note( $order, 'refund', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
@@ -751,13 +876,13 @@ function tap_init_gateway_class() {
 
 			else if ($response->status == 'AUTHORIZED')
             {
-                $void_response  = tap_request_void_with_retries( $active_sk, $_REQUEST['tap_id'] );
-                $void_succeeded = is_object( $void_response ) && isset( $void_response->status ) && 'VOID' === strtoupper( $void_response->status );
+                $void_response  = tap_request_legacy_adjustment_with_retries( $active_sk, $_REQUEST['tap_id'], 'void', $response->amount, $response->currency, $mismatch['reason'] );
+                $void_succeeded = $void_response->success;
                 tap_flag_payment_auto_cancel( $order );
                 tap_flag_mismatch_cancel( $order );
                 $order->update_status(
                 	'cancelled',
-                	sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) )
+                	sanitize_text_field( 'Payment declined (' . $mismatch['label'] . ').' ) . ("<br>") . ('ID') . (':') . ( $_GET['tap_id'] . ("<br>") . ('Payment Type :') . ( $response->source->payment_method ) . ("<br>") . ('Payment Ref:') . ( $response->reference->payment ) . ("<br>") . ('Request ID:') . $void_response->request_id )
                 );
                 if ( ! $void_succeeded ) {
                 	tap_add_fraud_alert_note( $order, 'void', $mismatch, $_REQUEST['tap_id'], $response->amount, $response->currency, $order_amount, $order_currency );
@@ -772,6 +897,7 @@ function tap_init_gateway_class() {
  	public function tap_checkout_receipt_page($order_id) {
  		global $woocommerce;
  		$order = wc_get_order( $order_id );
+ 		$saved_customer_id = tap_get_saved_customer_id( $order, $this->save_card, $this->testmode );
  		// Build items from the order being paid, not the live cart. On the
  		// order-pay endpoint the cart may be empty or hold different products,
  		// which would send Tap the wrong items (the SDK validates them client-side).
@@ -830,6 +956,7 @@ function tap_init_gateway_class() {
  			
  		echo '<input type="hidden" id="chg" value="' . $this->payment_mode . '" />';
  		echo '<input type="hidden" id="save_card" value="' . $this->save_card . '" />';
+ 		echo '<input type="hidden" id="tap_customer_id" value="' . esc_attr( $saved_customer_id ) . '" />';
  		echo '<input type="hidden" id="payment_mode" value="' . $this->payment_mode . '" />';
  		echo '<input type="hidden" id="amount" value="' . $order->total . '" />';
  		echo '<input type="hidden" id="currency" value="' . $order->currency . '" />';
@@ -837,7 +964,7 @@ function tap_init_gateway_class() {
  		echo '<input type="hidden" id="billing_last_name" value="' . $last_name . '" />';
  		echo '<input type="hidden" id="billing_email" value="' . $order->billing_email . '" />';
  		echo '<input type="hidden" id="billing_phone" value="' . $order->billing_phone . '" />';
- 		echo '<input type="hidden" id="customer_user_id" value="' . get_current_user_id() . '" />';
+ 		echo '<input type="hidden" id="customer_user_id" value="' . absint( $order->get_user_id() ) . '" />';
  		echo '<input type="hidden" id="merchant_id" value="'. $merchant_id .'"/>';
 
 
@@ -1030,7 +1157,7 @@ function tap_init_gateway_class() {
       		if (is_checkout()) {
 				if ($this->ui_mode == 'popup' || $this->ui_mode == 'redirect' ){
 			
-					wp_enqueue_script( 'tap_js', 'https://tap-sdks.b-cdn.net/checkout/1.5.0-beta/index.js', array('jquery') );
+					wp_enqueue_script( 'tap_js', 'https://tap-sdks.b-cdn.net/checkout/1.5.0-beta/indexk.js', array('jquery') );
 					$taap_version = @filemtime( plugin_dir_path( __FILE__ ) . 'tap.js' );
 					wp_register_script( 'woocommerce_tap', plugins_url( 'tap.js', __FILE__ ), array('jquery'), $taap_version );
 					wp_enqueue_style( 'tap-payment', plugins_url( 'tap-payment.css', __FILE__ ) );
@@ -1321,6 +1448,8 @@ function tap_init_gateway_class() {
 			if ($this->ui_mode == 'redirect') {
 			
 				$currencyCode = $order->get_currency();
+				$should_save_card = tap_setting_is_enabled( $this->save_card ) && (int) $order->get_user_id() > 0;
+				$saved_customer_id = tap_get_saved_customer_id( $order, $this->save_card, $this->testmode );
 			   $orderid = $order->get_id();
 			   $order_items = $order->get_items();
 				if ($this->payment_mode	== 'authorize') {
@@ -1376,7 +1505,7 @@ function tap_init_gateway_class() {
 				$trans_object["amount"]                   = $order_amount;
 				$trans_object["currency"]                 = $currencyCode;
 				$trans_object["threeDsecure"]             = true;
-				$trans_object["save_card"]                = false;
+				$trans_object["save_card"]                = $should_save_card;
 				$trans_object["description"]              = $orderid;
 				$trans_object["statement_descriptor"]     = 'Sample';
 				$trans_object["metadata"]["requestId"]         = $request_id;
@@ -1393,11 +1522,18 @@ function tap_init_gateway_class() {
 				$trans_object["customer"]["email"]        = $billing_email;
 				$trans_object["customer"]["phone"]["country_code"]  = $country_code;
 				$trans_object["customer"]["phone"]["number"] = $biliing_fone;
+				if ( '' !== $saved_customer_id ) {
+					$trans_object["customer"]["id"] = $saved_customer_id;
+				}
 				$trans_object["source"]["id"] = $source_id;
 				$trans_object["post"]["url"]  = $post_url;
 				$trans_object["redirect"]["url"] = $return_url;
+
+
 				$frequest = json_encode($trans_object, JSON_UNESCAPED_UNICODE);
 				$frequest = stripslashes($frequest);
+
+
 				
 				if ($this->testmode == "testmode"){
                 	$active_pk = $this->test_public_key;
@@ -1459,47 +1595,226 @@ function tap_init_gateway_class() {
     	}
 
     	public function process_refund($order_id, $amount = null, $reason = ''){
-			global $post, $woocommerce;
-			
-			$order   = new WC_Order($order_id);
-			$transID = get_post_meta( $order->id, '_transaction_id');
-			$currency = $order->currency;
-	 		$refund_url = 'https://api.tap.company/v2/refunds';
-	 		$refund_request['charge_id'] = $transID;
-	 		$refund_request['amount'] = $amount;
-	 		$refund_request['currency'] = $currency;
-	 		$refund_request['description'] = "Description";
-	 		$refund_request['reason'] = $reason;
-         	$refund_request['reference']['merchant']  = "txn_0001";	 
-	      	$refund_request['metadata']['udf1']= "test1";
-	      	$refund_request['metadata']['udf2']= "test2";
-	      	$refund_request['post']['url']  = "http://your_url.com/post";
-	 		$json_request = json_encode($refund_request);
-	 		$json_request = str_replace( '\/', '/', $json_request );
-	 		$json_request = str_replace(array('[',']'),'',$json_request);
-
-	 		$active_sk = '';
-			if ($this->testmode == '1') {
-	 			$active_sk = $this->test_secret_key;
-			} else {
-	 			$active_sk = $this->live_secret_key;
+			$order = wc_get_order( $order_id );
+			if ( ! $order ) {
+				return new WP_Error( 'tap_refund_failed', __( 'Unable to refund. Please try again later.', 'woothemes' ) );
+			}
+			if ( '' === trim( (string) $reason ) ) {
+				return new WP_Error( 'tap_refund_reason_required', __( 'Reason is required', 'woothemes' ) );
 			}
 
-			$response = tap_api_request( 'https://api.tap.company/v2/refunds', $active_sk, array(
+			$transaction_id = $order->get_transaction_id();
+			if ( empty( $transaction_id ) ) {
+				$transaction_id = $order->get_meta( '_tap_charge_id' );
+			}
+			if ( empty( $transaction_id ) ) {
+				$order->add_order_note( 'Refund failed: Tap charge ID is missing.' );
+				return new WP_Error( 'tap_refund_failed', __( 'Unable to refund. Please try again later.', 'woothemes' ) );
+			}
+
+			$active_sk = ( '1' === (string) $this->testmode ) ? $this->test_secret_key : $this->live_secret_key;
+			$is_void   = 0 === strpos( $transaction_id, 'auth_' );
+			$request_id = 'legacy-refund_' . time();
+			$response   = tap_api_request( 'https://api.tap.company/v2/platform/magento/api/v2/legacy-refund', $active_sk, array(
 				'method' => 'POST',
-				'body'   => $json_request,
+				'body'   => array(
+					'request_id'     => $request_id,
+					'tap_id'         => $transaction_id,
+					'type'           => $is_void ? 'void' : 'refund',
+					'amount'         => (float) $amount,
+					'currency'       => $order->get_currency(),
+					'reason'         => $reason,
+					'platform'       => 'wordpress',
+					'website_address'=> home_url(),
+					'plugin_ver'     => '2.1.1',
+				),
+				'headers' => array(
+					'secret_key: ' . $active_sk,
+				),
 			) );
-	 		if ($response->id) {
-	 			if ( $response->status == 'PENDING') {
-	 				$order->add_order_note(sanitize_text_field('Tap Refund successful').("<br>").'Refund ID'.("<br>"). $response->id);
-	 						return true;
-	 			}
-	 		} 
-	 		else { 
-	 			return false;
-	 		}
+
+			// The legacy endpoint may return the Tap result directly or wrap it
+			// in data/result/response. Read all supported shapes consistently.
+			$status       = '';
+			$response_id  = '';
+			$response_set = is_object( $response )
+				? array(
+					$response,
+					isset( $response->data ) ? $response->data : null,
+					isset( $response->result ) ? $response->result : null,
+					isset( $response->response ) ? $response->response : null,
+				)
+				: array();
+			foreach ( $response_set as $response_part ) {
+				if ( ! is_object( $response_part ) ) {
+					continue;
+				}
+				if ( isset( $response_part->status ) && is_string( $response_part->status ) ) {
+					$candidate_status = strtoupper( $response_part->status );
+					if ( '' === $status || in_array( $candidate_status, array( 'REFUNDED', 'VOID', 'VOIDED' ), true ) ) {
+						$status = $candidate_status;
+					}
+				}
+				if ( '' === $response_id && ! empty( $response_part->id ) ) {
+					$response_id = sanitize_text_field( $response_part->id );
+				}
+			}
+
+			if ( $is_void && in_array( $status, array( 'VOID', 'VOIDED' ), true ) ) {
+				$note = 'Void successful.'
+					. '<br>Authorization ID:' . sanitize_text_field( $transaction_id )
+					. '<br>Amount:' . wc_format_decimal( $amount ) . ' ' . $order->get_currency()
+					. '<br>Request ID:' . sanitize_text_field( $request_id );
+				$order->update_meta_data( '_tap_void_completed', '1' );
+				$order->update_meta_data( '_tap_skip_cancel_recheck', '1' );
+				$order->update_meta_data( '_tap_admin_success_message', 'Void successful.' );
+				$order->save();
+				if ( 'cancelled' === $order->get_status() ) {
+					$order->add_order_note( $note );
+				} else {
+					$order->update_status( 'cancelled', $note );
+				}
+				return true;
+			}
+
+			if ( ! $is_void && 'REFUNDED' === $status ) {
+				$refund_id = $response_id;
+				$note      = 'Refund successful.'
+					. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' )
+					. '<br>Amount:' . wc_format_decimal( $amount ) . ' ' . $order->get_currency()
+					. '<br>Request ID:' . sanitize_text_field( $request_id );
+				$order->update_status( 'refunded', $note );
+				$order->update_meta_data( '_tap_admin_success_message', 'Refund successful.' );
+				$order->save();
+				return true;
+			}
+
+			$error_message = '';
+			if ( is_object( $response ) && isset( $response->errors->message ) ) {
+				$error_message = sanitize_text_field( $response->errors->message );
+			}
+			$operation = $is_void ? 'Void' : 'Refund';
+			$order->add_order_note(
+				$operation . ' failed.'
+					. ( $status ? '<br>Tap status:' . sanitize_text_field( $status ) : '' )
+					. ( $error_message ? '<br>Reason:' . $error_message : '' )
+					. '<br>Request ID:' . sanitize_text_field( $request_id )
+				. '<br>Please try again later.'
+			);
+			tap_log( $operation . ' failed for order #' . $order->get_id() . '; request=' . $request_id . '; Tap status=' . ( $status ? $status : 'empty response' ), 'error' );
+
+			return new WP_Error(
+				$is_void ? 'tap_void_failed' : 'tap_refund_failed',
+				$is_void
+					? __( 'Unable to void. Please try again later.', 'woothemes' )
+					: __( 'Unable to refund. Please try again later.', 'woothemes' )
+			);
 		}
    	}
+}
+
+
+/**
+ * Require a reason for Tap API refunds/voids, and relabel WooCommerce's
+ * API-refund controls as "Void" for authorization transactions. WooCommerce
+ * has no separate gateway void UI, so it still submits through
+ * process_refund(), where the auth_ prefix selects the void operation.
+ *
+ * @param WC_Order $order Order currently being edited.
+ * @return void
+ */
+add_action( 'woocommerce_order_item_add_action_buttons', 'tap_relabel_refund_controls_for_authorization' );
+function tap_relabel_refund_controls_for_authorization( $order ) {
+	if ( ! ( $order instanceof WC_Order ) || 'tap' !== $order->get_payment_method() ) {
+		return;
+	}
+
+	$transaction_id = $order->get_transaction_id();
+	if ( empty( $transaction_id ) ) {
+		$transaction_id = $order->get_meta( '_tap_charge_id' );
+	}
+	$is_authorization = 0 === strpos( (string) $transaction_id, 'auth_' );
+	?>
+	<script>
+	document.addEventListener('DOMContentLoaded', function () {
+		<?php if ( $is_authorization ) : ?>
+		var openButton = document.querySelector('button.refund-items');
+		if (openButton) {
+			openButton.textContent = <?php echo wp_json_encode( __( 'Void', 'woothemes' ) ); ?>;
+		}
+
+		var apiButton = document.querySelector('button.do-api-refund');
+		if (apiButton) {
+			apiButton.innerHTML = apiButton.innerHTML.replace(
+				/^Refund\b/,
+				<?php echo wp_json_encode( __( 'Void', 'woothemes' ) ); ?>
+			);
+		}
+		<?php endif; ?>
+
+		var tapApiButton = document.querySelector('button.do-api-refund');
+		if (tapApiButton) {
+			tapApiButton.addEventListener('click', function (event) {
+				var reasonField = document.querySelector('#refund_reason');
+				if (!reasonField || !reasonField.value.trim()) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					window.alert(<?php echo wp_json_encode( __( 'Reason is required', 'woothemes' ) ); ?>);
+				}
+			});
+		}
+	});
+	</script>
+	<?php
+}
+
+/**
+ * Show the Tap refund/void success message after WooCommerce's AJAX request
+ * reloads the order edit page.
+ */
+add_action( 'admin_notices', 'tap_show_refund_or_void_success_notice' );
+function tap_show_refund_or_void_success_notice() {
+	$order_id = 0;
+	if ( isset( $_GET['post'] ) ) {
+		$order_id = absint( wp_unslash( $_GET['post'] ) );
+	} elseif ( isset( $_GET['id'] ) ) {
+		$order_id = absint( wp_unslash( $_GET['id'] ) );
+	}
+	if ( ! $order_id ) {
+		return;
+	}
+
+	$order = wc_get_order( $order_id );
+	if ( ! $order || 'tap' !== $order->get_payment_method() ) {
+		return;
+	}
+
+	$message = $order->get_meta( '_tap_admin_success_message' );
+	if ( empty( $message ) ) {
+		return;
+	}
+
+	$order->delete_meta_data( '_tap_admin_success_message' );
+	$order->save();
+	echo '<div class="notice notice-success is-dismissible"><p>' . esc_html( $message ) . '</p></div>';
+}
+
+/**
+ * WooCommerce normally marks a fully refunded order as "refunded" after the
+ * gateway call succeeds. A voided authorization was never captured, so keep
+ * that order "cancelled" instead.
+ *
+ * @param string $status   WooCommerce's proposed fully-refunded status.
+ * @param int    $order_id Order ID.
+ * @return string
+ */
+add_filter( 'woocommerce_order_fully_refunded_status', 'tap_use_cancelled_status_for_void', 10, 2 );
+function tap_use_cancelled_status_for_void( $status, $order_id ) {
+	$order = wc_get_order( $order_id );
+	if ( $order && 'tap' === $order->get_payment_method() && '1' === $order->get_meta( '_tap_void_completed' ) ) {
+		return 'cancelled';
+	}
+	return $status;
 }
 
 
@@ -1621,6 +1936,16 @@ function tap_handle_order_cancelled( $order_id, $order = null ) {
 		$order = wc_get_order( $order_id );
 	}
 	if ( ! $order ) {
+		return;
+	}
+
+	// A successful admin void intentionally changes the order to cancelled.
+	// Do not re-fetch the authorization and let the cancellation safety net
+	// replace that definitive result with another status/note.
+	if ( '1' === $order->get_meta( '_tap_skip_cancel_recheck' ) || '1' === $order->get_meta( '_tap_void_completed' ) ) {
+		$order->delete_meta_data( '_tap_skip_cancel_recheck' );
+		$order->save();
+		tap_log( 'Skipped cancel recheck for order #' . $order->get_id() . ' — authorization was successfully voided.', 'info' );
 		return;
 	}
 
@@ -1848,6 +2173,7 @@ function tap_recheck_charge_on_cancel( $order ) {
 
 	$response = tap_api_request( $url . $charge_id, $active_sk, array( 'method' => 'GET' ) );
 
+
 	// Mark as rechecked regardless, so we don't hit the API repeatedly.
 
 
@@ -1905,12 +2231,13 @@ function tap_recheck_charge_on_cancel( $order ) {
 	} elseif ( ! $amounts_match && 'CAPTURED' === $status ) {
 		// Mismatch — refund like webhook/callback, naming exactly what differed.
 		$mismatch         = tap_get_mismatch_details( $order->get_total(), $order->get_currency(), $tap_amount, $tap_currency );
-		$refund_response  = tap_request_refund_with_retries( $active_sk, $charge_id, $tap_amount, $tap_currency, $mismatch['reason'] );
-		$refund_succeeded = is_object( $refund_response ) && ! empty( $refund_response->id );
+		$refund_response  = tap_request_legacy_adjustment_with_retries( $active_sk, $charge_id, 'refund', $tap_amount, $tap_currency, $mismatch['reason'] );
+		$refund_succeeded = $refund_response->success;
 		$refund_id        = $refund_succeeded ? $refund_response->id : '';
 		$mismatch_note = sanitize_text_field( 'Payment failed (' . $mismatch['label'] . ').' )
 			. $detail_note
-			. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' );
+			. ( $refund_id ? '<br>Refund ID:' . $refund_id : '' )
+			. '<br>Request ID:' . $refund_response->request_id;
 		if ( $already_cancelled ) {
 			$order->add_order_note( $mismatch_note );
 		} else {
