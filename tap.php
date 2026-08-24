@@ -564,7 +564,6 @@ function tap_init_gateway_class() {
 		}
 
 		public function webhook($order_id) {
-			exit;
 			$data = json_decode(file_get_contents("php://input"), true);
         	$headers = apache_request_headers();
         	$header = getallheaders();
